@@ -1,0 +1,67 @@
+name: cloudguard
+
+on:
+  push:
+    branches: ["main"]
+  schedule:
+    # Every Monday at 08:00 UTC
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write   # Required for OIDC-based AWS auth
+
+jobs:
+  scan:
+    name: AWS Security Scan
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        region:
+          - us-east-1
+          - us-west-2
+          - eu-west-1
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ matrix.region }}
+
+      - name: Run cloudguard
+        id: scan
+        # Exit code 2 = critical/high findings; treat as failure in CI
+        run: |
+          python cloudguard.py \
+            --region ${{ matrix.region }} \
+            --output findings-${{ matrix.region }}.json
+        continue-on-error: true
+
+      - name: Upload findings artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: findings-${{ matrix.region }}
+          path: findings-${{ matrix.region }}.json
+          retention-days: 90
+
+      - name: Fail on critical or high findings
+        if: steps.scan.outputs.exit_code == '2' || steps.scan.outcome == 'failure'
+        run: |
+          echo "::error::cloudguard found CRITICAL or HIGH severity issues in ${{ matrix.region }}. Review the uploaded findings artifact."
+          exit 1
